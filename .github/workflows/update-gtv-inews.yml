@@ -1,0 +1,123 @@
+name: Update GTV and iNews m3u8
+
+on:
+  schedule:
+    - cron: "*/5 * * * *"   # cuba jalan tiap 5 minit (GitHub mungkin delay/tangguh)
+  workflow_dispatch:          # butang "Run workflow" di tab Actions
+
+permissions:
+  contents: write
+
+jobs:
+  grab:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - name: Install Playwright and capture GTV + iNews m3u8
+        run: |
+          set -e
+          npm init -y >/dev/null 2>&1
+          npm install playwright
+          npx playwright install --with-deps chromium
+
+          node -e '
+            const { chromium } = require("playwright");
+            const fs = require("fs");
+
+            const channels = [
+              {
+                name: "GTV",
+                url: "https://m.rctiplus.com/tv/gtv",
+                filter: "gtv-sdi",
+                output: "gtv.m3u8",
+                bandwidth: 640000
+              },
+              {
+                name: "iNews",
+                url: "https://m.rctiplus.com/tv/inews",
+                filter: "inews-sdi",
+                output: "inews.m3u8",
+                bandwidth: 640000
+              }
+            ];
+
+            (async () => {
+              const browser = await chromium.launch({ headless: true });
+              const context = await browser.newContext({
+                userAgent: "Mozilla/5.0 (Linux; Android 13; Mobile) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Mobile Safari/537.36",
+                viewport: { width: 412, height: 915 }
+              });
+
+              let savedCount = 0;
+
+              for (const ch of channels) {
+                const page = await context.newPage();
+                const matches = [];
+
+                page.on("response", (res) => {
+                  const url = res.url();
+                  if (
+                    url.includes("poclive.rctiplus.id") &&
+                    url.includes(ch.filter) &&
+                    url.includes(".m3u8")
+                  ) {
+                    matches.push(url);
+                    console.log(`[${ch.name}] MATCH:`, res.status(), url);
+                  }
+                });
+
+                try {
+                  await page.goto(ch.url, { waitUntil: "domcontentloaded", timeout: 60000 });
+                  await page.waitForTimeout(10000);
+                  await page.mouse.click(206, 260).catch(() => {});
+                  await page.waitForTimeout(90000);
+                } catch (err) {
+                  console.error(`[${ch.name}] Error semasa buka halaman:`, err.message);
+                } finally {
+                  await page.close().catch(() => {});
+                }
+
+                const found = matches[matches.length - 1];
+                if (!found) {
+                  console.error(`[${ch.name}] Tiada URL poclive .m3u8 ditangkap.`);
+                  continue;
+                }
+
+                const content = [
+                  "#EXTM3U",
+                  "#EXT-X-VERSION:3",
+                  `#EXT-X-STREAM-INF:PROGRAM-ID=1,BANDWIDTH=${ch.bandwidth}`,
+                  found,
+                  ""
+                ].join("\n");
+
+                fs.writeFileSync(ch.output, content, "utf8");
+                console.log(`[${ch.name}] Saved ${ch.output} with:`, found);
+                savedCount++;
+              }
+
+              await browser.close();
+
+              if (savedCount === 0) {
+                process.exit(1);
+              }
+            })();
+          '
+
+      - name: Commit playlists if changed
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add gtv.m3u8 inews.m3u8 2>/dev/null || true
+          if git diff --staged --quiet; then
+            echo "Tiada perubahan pada playlist."
+          else
+            git commit -m "chore: update GTV and iNews m3u8"
+            git push
+          fi
